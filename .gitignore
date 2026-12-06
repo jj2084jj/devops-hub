@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release/
+packages/*/dist/
+server/target/
+.env
+.env.local
+*.log
+*.tsbuildinfo
+.DS_Store

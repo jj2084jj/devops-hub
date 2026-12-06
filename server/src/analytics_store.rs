@@ -1,0 +1,794 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{FromRow, PgPool};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+const QUEUE_CAPACITY: usize = 10_000;
+const BATCH_MAX_SIZE: usize = 100;
+const FLUSH_INTERVAL_MS: u64 = 1_000;
+
+#[derive(Debug, Clone)]
+pub struct AnalyticsEventRecord {
+    pub service_id: String,
+    pub env: String,
+    pub is_bot: bool,
+    pub visitor_id: String,
+    pub session_id: Option<String>,
+    pub guest_token: Option<String>,
+    pub event_name: String,
+    pub page_path: Option<String>,
+    pub referrer: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub properties: Value,
+    pub user_agent: Option<String>,
+    pub ip_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ServiceRecord {
+    pub id: String,
+    pub name: String,
+    pub write_key: String,
+    pub allowed_origins: Value,
+    pub funnel_steps: Value,
+    pub config: Value,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServicePortfolioCard {
+    pub id: String,
+    pub name: String,
+    pub is_active: bool,
+    pub today_uv: i64,
+    pub yesterday_uv: i64,
+    pub period_uv: i64,
+    pub period_events: i64,
+    pub last_event_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortfolioOverview {
+    pub days: i32,
+    pub env: String,
+    pub total_services: usize,
+    pub total_uv: i64,
+    pub total_events: i64,
+    pub dropped_events: u64,
+    pub services: Vec<ServicePortfolioCard>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct DailySeriesPoint {
+    pub event_date_kst: NaiveDate,
+    pub total_events: i64,
+    pub unique_visitors: i64,
+    pub unique_sessions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct NamedCount {
+    pub label: String,
+    pub total_events: i64,
+    pub unique_visitors: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceOverview {
+    pub service_id: String,
+    pub days: i32,
+    pub env: String,
+    pub total_events: i64,
+    pub unique_visitors: i64,
+    pub unique_sessions: i64,
+    pub daily_series: Vec<DailySeriesPoint>,
+    pub top_events: Vec<NamedCount>,
+    pub top_utm_sources: Vec<NamedCount>,
+    pub top_referrers: Vec<NamedCount>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FunnelStepResult {
+    pub step: String,
+    pub visitors: i64,
+    pub conversion_from_first: f64,
+    pub conversion_from_prev: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FunnelResponse {
+    pub service_id: String,
+    pub days: i32,
+    pub env: String,
+    pub mode: String,
+    pub steps: Vec<FunnelStepResult>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct EventLogRow {
+    pub id: i64,
+    pub service_id: String,
+    pub env: String,
+    pub is_bot: bool,
+    pub visitor_id: String,
+    pub session_id: Option<String>,
+    pub guest_token: Option<String>,
+    pub event_name: String,
+    pub page_path: Option<String>,
+    pub referrer: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub properties: Value,
+    pub user_agent: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct AnalyticsStore {
+    pool: Option<PgPool>,
+    tx: Arc<RwLock<Option<mpsc::Sender<AnalyticsEventRecord>>>>,
+    dropped_events: Arc<AtomicU64>,
+    worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl AnalyticsStore {
+    pub fn new(pool: Option<PgPool>) -> Self {
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        if let Some(pg_pool) = pool.clone() {
+            let (tx, rx) = mpsc::channel::<AnalyticsEventRecord>(QUEUE_CAPACITY);
+            let handle = tokio::spawn(run_batch_worker(pg_pool, rx));
+            Self {
+                pool,
+                tx: Arc::new(RwLock::new(Some(tx))),
+                dropped_events,
+                worker_handle: Arc::new(Mutex::new(Some(handle))),
+            }
+        } else {
+            Self {
+                pool: None,
+                tx: Arc::new(RwLock::new(None)),
+                dropped_events,
+                worker_handle: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// 001 마이그레이션 멱등 초기화
+    pub async fn ensure_schema(&self) -> Result<(), sqlx::Error> {
+        let Some(ref pool) = self.pool else {
+            return Ok(());
+        };
+        sqlx::raw_sql(include_str!("../migrations/001_init_cms.sql"))
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 논블로킹 인메모리 큐 적재 (큐 포화 시 본 서비스 보호를 위해 Drop)
+    pub fn enqueue(&self, events: Vec<AnalyticsEventRecord>) -> (usize, usize) {
+        let sender = self.tx.read().ok().and_then(|g| g.clone());
+        let Some(tx) = sender else {
+            return (0, events.len());
+        };
+
+        let mut queued = 0usize;
+        let mut dropped = 0usize;
+        for ev in events {
+            match tx.try_send(ev) {
+                Ok(_) => queued += 1,
+                Err(_) => {
+                    dropped += 1;
+                    self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if dropped > 0 {
+            warn!(
+                "analytics 큐 포화로 {}건 드롭 (누적 드롭: {})",
+                dropped,
+                self.dropped_count()
+            );
+        }
+        (queued, dropped)
+    }
+
+    /// Graceful Shutdown: 송신단을 닫고 배치 워커가 잔여 이벤트를 Flush할 때까지 최대 5초 대기
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.tx.write() {
+            guard.take();
+        }
+        let handle = {
+            let mut guard = self.worker_handle.lock().await;
+            guard.take()
+        };
+        if let Some(h) = handle {
+            match tokio::time::timeout(Duration::from_secs(5), h).await {
+                Ok(_) => info!("analytics 배치 워커 정상 종료 및 잔여 이벤트 Flush 완료"),
+                Err(_) => warn!("analytics 배치 워커 종료 타임아웃 (5s)"),
+            }
+        }
+    }
+
+    // ---------------- Admin Services CRUD ----------------
+
+    pub async fn list_services(&self) -> Result<Vec<ServiceRecord>, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        sqlx::query_as::<_, ServiceRecord>(
+            r#"
+            SELECT id, name, write_key, allowed_origins, funnel_steps, config,
+                   is_active, created_at, updated_at
+            FROM services
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_service(&self, id: &str) -> Result<Option<ServiceRecord>, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        sqlx::query_as::<_, ServiceRecord>(
+            r#"
+            SELECT id, name, write_key, allowed_origins, funnel_steps, config,
+                   is_active, created_at, updated_at
+            FROM services
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn upsert_service(
+        &self,
+        id: &str,
+        name: &str,
+        write_key: &str,
+        allowed_origins: &Value,
+        funnel_steps: &Value,
+        config: &Value,
+        is_active: bool,
+    ) -> Result<ServiceRecord, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        sqlx::query_as::<_, ServiceRecord>(
+            r#"
+            INSERT INTO services (
+                id, name, write_key, allowed_origins, funnel_steps, config, is_active
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (id) DO UPDATE
+            SET name = EXCLUDED.name,
+                write_key = EXCLUDED.write_key,
+                allowed_origins = EXCLUDED.allowed_origins,
+                funnel_steps = EXCLUDED.funnel_steps,
+                config = EXCLUDED.config,
+                is_active = EXCLUDED.is_active,
+                updated_at = NOW()
+            RETURNING id, name, write_key, allowed_origins, funnel_steps, config,
+                      is_active, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(name)
+        .bind(write_key)
+        .bind(allowed_origins)
+        .bind(funnel_steps)
+        .bind(config)
+        .bind(is_active)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    // ---------------- Admin Analytics Queries ----------------
+
+    pub async fn get_portfolio_overview(
+        &self,
+        days: i32,
+        env: &str,
+    ) -> Result<PortfolioOverview, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        let services = self.list_services().await?;
+
+        #[derive(FromRow)]
+        struct SvcAgg {
+            service_id: String,
+            today_uv: i64,
+            yesterday_uv: i64,
+            period_uv: i64,
+            period_events: i64,
+            last_event_at: Option<DateTime<Utc>>,
+        }
+
+        let aggs = sqlx::query_as::<_, SvcAgg>(
+            r#"
+            SELECT
+                service_id,
+                COUNT(DISTINCT visitor_id) FILTER (
+                    WHERE (created_at AT TIME ZONE 'Asia/Seoul')::date = (NOW() AT TIME ZONE 'Asia/Seoul')::date
+                ) AS today_uv,
+                COUNT(DISTINCT visitor_id) FILTER (
+                    WHERE (created_at AT TIME ZONE 'Asia/Seoul')::date = ((NOW() AT TIME ZONE 'Asia/Seoul')::date - INTERVAL '1 day')::date
+                ) AS yesterday_uv,
+                COUNT(DISTINCT visitor_id) AS period_uv,
+                COUNT(*) AS period_events,
+                MAX(created_at) AS last_event_at
+            FROM analytics_events
+            WHERE created_at >= NOW() - make_interval(days => $1)
+              AND ($2 = 'all' OR env = $2)
+              AND is_bot = FALSE
+            GROUP BY service_id
+            "#,
+        )
+        .bind(days)
+        .bind(env)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut agg_map: HashMap<String, SvcAgg> = HashMap::new();
+        for a in aggs {
+            agg_map.insert(a.service_id.clone(), a);
+        }
+
+        let mut cards = Vec::with_capacity(services.len());
+        let mut total_uv = 0i64;
+        let mut total_events = 0i64;
+
+        for svc in &services {
+            let agg = agg_map.get(&svc.id);
+            let card = ServicePortfolioCard {
+                id: svc.id.clone(),
+                name: svc.name.clone(),
+                is_active: svc.is_active,
+                today_uv: agg.map(|a| a.today_uv).unwrap_or(0),
+                yesterday_uv: agg.map(|a| a.yesterday_uv).unwrap_or(0),
+                period_uv: agg.map(|a| a.period_uv).unwrap_or(0),
+                period_events: agg.map(|a| a.period_events).unwrap_or(0),
+                last_event_at: agg.and_then(|a| a.last_event_at),
+            };
+            total_uv += card.period_uv;
+            total_events += card.period_events;
+            cards.push(card);
+        }
+
+        Ok(PortfolioOverview {
+            days,
+            env: env.to_string(),
+            total_services: services.len(),
+            total_uv,
+            total_events,
+            dropped_events: self.dropped_count(),
+            services: cards,
+        })
+    }
+
+    pub async fn get_service_overview(
+        &self,
+        service_id: &str,
+        days: i32,
+        env: &str,
+    ) -> Result<ServiceOverview, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+
+        let (total_events, unique_visitors, unique_sessions): (i64, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(*) AS total_events,
+                COUNT(DISTINCT visitor_id) AS unique_visitors,
+                COUNT(DISTINCT session_id) AS unique_sessions
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let daily_series = sqlx::query_as::<_, DailySeriesPoint>(
+            r#"
+            SELECT
+                (created_at AT TIME ZONE 'Asia/Seoul')::date AS event_date_kst,
+                COUNT(*) AS total_events,
+                COUNT(DISTINCT visitor_id) AS unique_visitors,
+                COUNT(DISTINCT session_id) AS unique_sessions
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+            GROUP BY 1
+            ORDER BY 1 ASC
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let top_events = sqlx::query_as::<_, NamedCount>(
+            r#"
+            SELECT
+                event_name AS label,
+                COUNT(*) AS total_events,
+                COUNT(DISTINCT visitor_id) AS unique_visitors
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+            GROUP BY 1
+            ORDER BY 2 DESC
+            LIMIT 15
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let top_utm_sources = sqlx::query_as::<_, NamedCount>(
+            r#"
+            SELECT
+                COALESCE(NULLIF(utm_source, ''), '(direct)') AS label,
+                COUNT(*) AS total_events,
+                COUNT(DISTINCT visitor_id) AS unique_visitors
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+            GROUP BY 1
+            ORDER BY 3 DESC
+            LIMIT 10
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let top_referrers = sqlx::query_as::<_, NamedCount>(
+            r#"
+            SELECT
+                COALESCE(NULLIF(referrer, ''), '(direct)') AS label,
+                COUNT(*) AS total_events,
+                COUNT(DISTINCT visitor_id) AS unique_visitors
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+            GROUP BY 1
+            ORDER BY 3 DESC
+            LIMIT 10
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        Ok(ServiceOverview {
+            service_id: service_id.to_string(),
+            days,
+            env: env.to_string(),
+            total_events,
+            unique_visitors,
+            unique_sessions,
+            daily_series,
+            top_events,
+            top_utm_sources,
+            top_referrers,
+        })
+    }
+
+    /// Strict(순서 기반) / Loose(단계별 UV) 퍼널 집계
+    pub async fn get_service_funnel(
+        &self,
+        service_id: &str,
+        days: i32,
+        env: &str,
+        strict: bool,
+    ) -> Result<FunnelResponse, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        let service = self
+            .get_service(service_id)
+            .await?
+            .ok_or_else(|| format!("서비스 '{}'를 찾을 수 없습니다.", service_id))?;
+
+        let steps: Vec<String> = serde_json::from_value(service.funnel_steps)
+            .unwrap_or_else(|_| vec!["page_view".to_string()]);
+
+        if steps.is_empty() {
+            return Ok(FunnelResponse {
+                service_id: service_id.to_string(),
+                days,
+                env: env.to_string(),
+                mode: if strict { "strict" } else { "loose" }.to_string(),
+                steps: vec![],
+            });
+        }
+
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT visitor_id, event_name
+            FROM analytics_events
+            WHERE service_id = $1
+              AND created_at >= NOW() - make_interval(days => $2)
+              AND ($3 = 'all' OR env = $3)
+              AND is_bot = FALSE
+              AND event_name = ANY($4)
+            ORDER BY visitor_id ASC, created_at ASC
+            "#,
+        )
+        .bind(service_id)
+        .bind(days)
+        .bind(env)
+        .bind(&steps)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let counts = compute_funnel_counts(&steps, &rows, strict);
+        let first_count = counts.first().copied().unwrap_or(0);
+
+        let mut results = Vec::with_capacity(steps.len());
+        for (idx, step) in steps.iter().enumerate() {
+            let v = counts[idx];
+            let prev = if idx == 0 { v } else { counts[idx - 1] };
+            let from_first = if first_count > 0 {
+                ((v as f64 / first_count as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let from_prev = if prev > 0 {
+                ((v as f64 / prev as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            results.push(FunnelStepResult {
+                step: step.clone(),
+                visitors: v,
+                conversion_from_first: from_first,
+                conversion_from_prev: from_prev,
+            });
+        }
+
+        Ok(FunnelResponse {
+            service_id: service_id.to_string(),
+            days,
+            env: env.to_string(),
+            mode: if strict { "strict" } else { "loose" }.to_string(),
+            steps: results,
+        })
+    }
+
+    pub async fn list_recent_events(
+        &self,
+        service_id: &str,
+        event_name: Option<&str>,
+        visitor_id: Option<&str>,
+        env: &str,
+        include_bots: bool,
+        limit: i64,
+    ) -> Result<Vec<EventLogRow>, String> {
+        let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
+        sqlx::query_as::<_, EventLogRow>(
+            r#"
+            SELECT id, service_id, env, is_bot, visitor_id, session_id, guest_token,
+                   event_name, page_path, referrer, utm_source, utm_medium, utm_campaign,
+                   properties, user_agent, created_at
+            FROM analytics_events
+            WHERE service_id = $1
+              AND ($2::text IS NULL OR event_name = $2)
+              AND ($3::text IS NULL OR visitor_id = $3)
+              AND ($4 = 'all' OR env = $4)
+              AND ($5 = TRUE OR is_bot = FALSE)
+            ORDER BY created_at DESC
+            LIMIT $6
+            "#,
+        )
+        .bind(service_id)
+        .bind(event_name)
+        .bind(visitor_id)
+        .bind(env)
+        .bind(include_bots)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// 정렬된 (visitor_id, event_name) 스트림에서 Strict(순서 보장) 또는 Loose 퍼널 집계
+pub fn compute_funnel_counts(steps: &[String], sorted_rows: &[(String, String)], strict: bool) -> Vec<i64> {
+    let mut counts = vec![0i64; steps.len()];
+    if steps.is_empty() {
+        return counts;
+    }
+
+    if strict {
+        let mut current_visitor: Option<&str> = None;
+        let mut next_step_idx: usize = 0;
+
+        for (visitor, event) in sorted_rows {
+            if current_visitor != Some(visitor.as_str()) {
+                current_visitor = Some(visitor.as_str());
+                next_step_idx = 0;
+            }
+            if next_step_idx < steps.len() && event == &steps[next_step_idx] {
+                counts[next_step_idx] += 1;
+                next_step_idx += 1;
+            }
+        }
+    } else {
+        let mut step_sets: Vec<HashSet<&str>> = vec![HashSet::new(); steps.len()];
+        for (visitor, event) in sorted_rows {
+            for (idx, step) in steps.iter().enumerate() {
+                if event == step {
+                    step_sets[idx].insert(visitor.as_str());
+                }
+            }
+        }
+        for (idx, set) in step_sets.into_iter().enumerate() {
+            counts[idx] = set.len() as i64;
+        }
+    }
+
+    counts
+}
+
+async fn run_batch_worker(pool: PgPool, mut rx: mpsc::Receiver<AnalyticsEventRecord>) {
+    let mut buffer: Vec<AnalyticsEventRecord> = Vec::with_capacity(BATCH_MAX_SIZE);
+    let mut ticker = tokio::time::interval(Duration::from_millis(FLUSH_INTERVAL_MS));
+
+    loop {
+        tokio::select! {
+            maybe_event = rx.recv() => {
+                match maybe_event {
+                    Some(ev) => {
+                        buffer.push(ev);
+                        if buffer.len() >= BATCH_MAX_SIZE {
+                            flush_batch(&pool, &mut buffer).await;
+                        }
+                    }
+                    None => {
+                        // 채널이 닫힘 -> 잔여 이벤트 최종 Flush 후 종료
+                        flush_batch(&pool, &mut buffer).await;
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if !buffer.is_empty() {
+                    flush_batch(&pool, &mut buffer).await;
+                }
+            }
+        }
+    }
+}
+
+async fn flush_batch(pool: &PgPool, buffer: &mut Vec<AnalyticsEventRecord>) {
+    if buffer.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(buffer);
+    let len = batch.len();
+
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!("analytics 배치 트랜잭션 시작 실패 ({}건 드롭): {}", len, err);
+            return;
+        }
+    };
+
+    for ev in &batch {
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT INTO analytics_events (
+                service_id, env, is_bot, visitor_id, session_id, guest_token,
+                event_name, page_path, referrer, utm_source, utm_medium, utm_campaign,
+                properties, user_agent, ip_hash
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            "#,
+        )
+        .bind(&ev.service_id)
+        .bind(&ev.env)
+        .bind(ev.is_bot)
+        .bind(&ev.visitor_id)
+        .bind(&ev.session_id)
+        .bind(&ev.guest_token)
+        .bind(&ev.event_name)
+        .bind(&ev.page_path)
+        .bind(&ev.referrer)
+        .bind(&ev.utm_source)
+        .bind(&ev.utm_medium)
+        .bind(&ev.utm_campaign)
+        .bind(&ev.properties)
+        .bind(&ev.user_agent)
+        .bind(&ev.ip_hash)
+        .execute(&mut *tx)
+        .await
+        {
+            warn!("analytics 이벤트 INSERT 실패: {}", err);
+            let _ = tx.rollback().await;
+            return;
+        }
+    }
+
+    if let Err(err) = tx.commit().await {
+        warn!("analytics 배치 커밋 실패 ({}건): {}", len, err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_funnel_prevents_step_inversion() {
+        let steps = vec![
+            "page_view".to_string(),
+            "card_created".to_string(),
+            "share_click".to_string(),
+        ];
+        // v1: 정상 순서 통과 (page_view -> card_created -> share_click)
+        // v2: 1단계 없이 2단계만 찍음 (Strict에서는 0으로 처리되어야 역전 방지)
+        // v3: 순서가 뒤바뀜 (card_created -> page_view -> share_click -> Strict에서는 1단계만 통과)
+        let rows = vec![
+            ("v1".into(), "page_view".into()),
+            ("v1".into(), "card_created".into()),
+            ("v1".into(), "share_click".into()),
+            ("v2".into(), "card_created".into()),
+            ("v3".into(), "card_created".into()),
+            ("v3".into(), "page_view".into()),
+            ("v3".into(), "share_click".into()),
+        ];
+
+        let strict = compute_funnel_counts(&steps, &rows, true);
+        assert_eq!(strict, vec![2, 1, 1]); // 역전 불가: 2 >= 1 >= 1
+
+        let loose = compute_funnel_counts(&steps, &rows, false);
+        assert_eq!(loose, vec![2, 3, 2]); // Loose는 2단계가 1단계보다 커짐
+    }
+}
