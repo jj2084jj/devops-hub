@@ -100,9 +100,10 @@ flowchart LR
 | 영역 | 동작 방식 및 엣지케이스 방어 |
 |---|---|
 | **비동기 배치 수집** | `POST /api/v1/events`는 이벤트를 `bounded(10,000)` 메모리 큐에 `try_send()`로 즉시 넣고 `202 Accepted`를 반환합니다. 백그라운드 워커가 1초 또는 100건 단위로 Bulk INSERT하며, 서버 종료(`SIGTERM`/`Ctrl+C`) 시 잔여 이벤트를 최대 5초간 안전하게 Flush합니다. |
-| **무프리플라이트 전송** | `my-cms-tracker` SDK는 `navigator.sendBeacon(..., new Blob([body], { type: "text/plain" }))`으로 전송해 페이지 이탈 시 CORS `OPTIONS` Preflight로 인한 이벤트 유실을 원천 차단합니다. |
-| **노이즈 차단** | `env` (`prod` / `dev`) 자동 태깅, 크롤러/헤드리스 봇 `User-Agent` 자동 판별(`is_bot`), 좌측 하단 `내 브라우저 제외` (`cms_opt_out`) 토글로 개발 트래픽 오염을 방지합니다. |
-| **Strict 퍼널** | 서비스마다 DB(`services.funnel_steps`)에 정의한 퍼널 단계를 기준으로, `visitor_id`별 시간순 통과 여부를 검증해 단계 역전 현상을 방지합니다. |
+| **무프리플라이트 전송 & 실패 복구** | `my-cms-tracker` SDK는 활성 세션 중 `fetch(keepalive)` 실패 시 최대 2회 큐 재적재로 복구하며, 페이지 이탈 시 `navigator.sendBeacon(..., text/plain)`으로 유실을 최소화합니다. (단, 브라우저 강제 종료·서버 비정상 중단 시 메모리 버퍼 특성상 일부 유실 가능) |
+| **서비스 키 & Origin 검증** | `POST /api/v1/events`는 30초 TTL 캐시로 등록된 `service_id`, `write_key`, `allowed_origins`, `is_active`를 검증해 미등록·오염 트래픽을 차단합니다. (`CMS_ENV=production`에서는 기본 비밀번호·시크릿·DB 미연결 시 Fail-Fast 종료) |
+| **프로세스 소유권 검증** | 서버 중지 전 My CMS가 직접 시작한 PID 또는 실제 프로세스의 작업 디렉터리(`cwd`) 일치 여부를 확인해, 등록되지 않은 외부 프로세스가 우연히 종료되는 사고를 방지합니다. |
+| **Strict 퍼널 (`occurred_at` 기반)** | SDK가 전송하는 `occurred_at`·`client_event_id`·세션 순번(`seq`) 기준으로 시간순 통과 여부를 검증해 네트워크 지연이나 배치 도착 순서 변경에도 단계 역전을 방지합니다. |
 | **논블로킹 서버 제어** | 데스크탑 앱은 `127.0.0.1` + `::1` 병렬 TCP 소켓 프로브와 비동기 일괄 `lsof -n -P`를 사용해 메인 스레드 블로킹(0ms) 없이 실행 상태를 5ms 내 감지합니다. |
 
 ---
@@ -156,6 +157,7 @@ import { initTracker, track } from "my-cms-tracker";
 initTracker({
   endpoint: "http://localhost:8090/api/v1/events",
   serviceId: "my-saas",
+  writeKey: "wk_my_saas_xxxxxxxxxxxx",
   // 선택: Amplitude / PostHog 등 외부 분석 툴 병행 시
   // onTrack: (eventName, props) => amplitude.track(eventName, props),
 });

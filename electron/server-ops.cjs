@@ -7,6 +7,7 @@ const { spawn, execFile, execFileSync } = require("child_process");
 const DATA_DIR = path.join(os.homedir(), ".my-cms");
 const LOG_DIR = path.join(DATA_DIR, "logs");
 const SERVERS_FILE = path.join(DATA_DIR, "servers.json");
+const RUNTIME_STATE_FILE = path.join(DATA_DIR, "runtime-state.json");
 
 const DEFAULT_SERVERS = [
   {
@@ -151,9 +152,75 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function stopServerByPort(port) {
+function loadRuntimeState() {
+  try {
+    if (!fs.existsSync(RUNTIME_STATE_FILE)) return {};
+    return JSON.parse(fs.readFileSync(RUNTIME_STATE_FILE, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function recordManagedPid(id, pid, cwd) {
+  ensureDirs();
+  const state = loadRuntimeState();
+  state[id] = { pid, cwd, startedAt: new Date().toISOString() };
+  fs.writeFileSync(RUNTIME_STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+}
+
+function getProcessCwd(pid) {
+  try {
+    const out = execFileSync(
+      "/usr/sbin/lsof",
+      ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }
+    );
+    const line = out.split("\n").find((l) => l.startsWith("n"));
+    return line ? line.slice(1).trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 종료 전 프로세스 소유권 검증: My CMS가 직접 시작한 PID이거나, 실제 cwd가 등록된 srv.cwd와 일치해야만 종료 허용
+ */
+function verifyProcessOwnership(pid, srv) {
+  if (!srv) return { allowed: false, reason: "서비스 메타데이터가 없습니다." };
+  const state = loadRuntimeState();
+  if (state[srv.id] && state[srv.id].pid === pid) {
+    return { allowed: true, reason: "managed_pid" };
+  }
+  const actualCwd = getProcessCwd(pid);
+  if (actualCwd && srv.cwd) {
+    const normActual = path.resolve(actualCwd);
+    const normExpected = path.resolve(srv.cwd);
+    if (normActual === normExpected || normActual.startsWith(normExpected + path.sep)) {
+      return { allowed: true, reason: "matched_cwd" };
+    }
+    return {
+      allowed: false,
+      reason: `외부 프로세스(PID ${pid}, cwd=${normActual})가 :${srv.port} 포트를 점유 중이라 안전을 위해 중지하지 않았습니다.`,
+    };
+  }
+  return {
+    allowed: false,
+    reason: `PID ${pid}의 소유권(cwd)을 확인할 수 없어 안전을 위해 중지하지 않았습니다.`,
+  };
+}
+
+async function stopServerByPort(port, srv = null) {
   const pids = getListeningPids(port);
   if (pids.length === 0) return { stopped: false, pids: [] };
+
+  if (srv) {
+    for (const pid of pids) {
+      const check = verifyProcessOwnership(pid, srv);
+      if (!check.allowed) {
+        throw new Error(check.reason);
+      }
+    }
+  }
 
   for (const pid of pids) {
     try {
@@ -207,6 +274,9 @@ function startServer(srv) {
   });
   child.unref();
   fs.closeSync(outFd);
+  if (child.pid) {
+    recordManagedPid(srv.id, child.pid, srv.cwd);
+  }
   return { started: true, pid: child.pid };
 }
 
@@ -233,6 +303,7 @@ module.exports = {
   getListeningPids,
   getBatchListeningPidsAsync,
   isPortOpenAsync,
+  verifyProcessOwnership,
   stopServerByPort,
   startServer,
   readLogs,

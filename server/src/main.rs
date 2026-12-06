@@ -87,9 +87,38 @@ async fn main() {
         )
         .init();
 
+    let cms_env = std::env::var("CMS_ENV").unwrap_or_else(|_| "dev".to_string());
+    let is_prod = cms_env == "production" || cms_env == "prod";
+    let require_db = is_prod
+        || std::env::var("REQUIRE_DB")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://mycms:localdevpassword@localhost:5432/my_cms_db".to_string()
     });
+
+    let ip_salt = std::env::var("ANALYTICS_IP_SALT")
+        .unwrap_or_else(|_| "change-me-in-production-salt".to_string());
+    let admin_password = std::env::var("ADMIN_PASSWORD")
+        .unwrap_or_else(|_| "admin1234".to_string());
+    let admin_session_secret = std::env::var("ADMIN_SESSION_SECRET")
+        .unwrap_or_else(|_| "change-me-session-secret".to_string());
+
+    // 운영 환경(CMS_ENV=production)에서는 기본 비밀번호·시크릿 사용 시 즉시 기동 거부 (Fail-Fast)
+    if is_prod {
+        if admin_password == "admin1234" || admin_password.len() < 8 {
+            panic!("CMS_ENV=production 에서는 안전한 ADMIN_PASSWORD(8자 이상)를 반드시 설정해야 합니다.");
+        }
+        if admin_session_secret.starts_with("change-me") || admin_session_secret.len() < 16 {
+            panic!("CMS_ENV=production 에서는 안전한 ADMIN_SESSION_SECRET(16자 이상)을 반드시 설정해야 합니다.");
+        }
+        if ip_salt.starts_with("change-me") {
+            panic!("CMS_ENV=production 에서는 안전한 ANALYTICS_IP_SALT를 반드시 설정해야 합니다.");
+        }
+    } else if admin_password == "admin1234" {
+        warn!("개발 기본 ADMIN_PASSWORD('admin1234')로 실행 중입니다. 운영 배포 시 반드시 변경하세요.");
+    }
 
     let pg_pool = match PgPoolOptions::new()
         .max_connections(10)
@@ -101,6 +130,9 @@ async fn main() {
             Some(pool)
         }
         Err(err) => {
+            if require_db {
+                panic!("PostgreSQL 연결 실패 (REQUIRE_DB/production 모드에서 기동 중단): {}", err);
+            }
             warn!("PostgreSQL 연결 실패 (무상태 폴백 모드로 기동): {}", err);
             None
         }
@@ -113,17 +145,14 @@ async fn main() {
         info!("My CMS 스키마 준비 완료");
     }
 
-    let ip_salt = std::env::var("ANALYTICS_IP_SALT")
-        .unwrap_or_else(|_| "change-me-in-production-salt".to_string());
-    let analytics_state = AnalyticsState::new(store.clone(), ip_salt);
+    let enforce_write_key = std::env::var("ENFORCE_WRITE_KEY")
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true);
+    let analytics_state = AnalyticsState::new(store.clone(), ip_salt, enforce_write_key);
 
-    let admin_password = std::env::var("ADMIN_PASSWORD")
-        .unwrap_or_else(|_| "admin1234".to_string());
-    let admin_session_secret = std::env::var("ADMIN_SESSION_SECRET")
-        .unwrap_or_else(|_| "change-me-session-secret".to_string());
     let cookie_secure = std::env::var("ADMIN_COOKIE_SECURE")
         .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
+        .unwrap_or(is_prod);
     let admin_state = AdminState::new(
         store.clone(),
         admin_password,

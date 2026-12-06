@@ -296,6 +296,7 @@ export default function App() {
             <ServiceDashboardView
               serviceId={page.id}
               serviceName={activeService?.name ?? page.id}
+              writeKey={activeService?.write_key}
               days={days}
               env={env}
             />

@@ -16,13 +16,14 @@ import { generateTrackingSnippet } from "../lib/snippet";
 interface Props {
   serviceId: string;
   serviceName: string;
+  writeKey?: string;
   days: number;
   env: string;
 }
 
 type TabKey = "overview" | "funnel" | "events" | "snippet";
 
-export function ServiceDashboardView({ serviceId, serviceName, days, env }: Props) {
+export function ServiceDashboardView({ serviceId, serviceName, writeKey, days, env }: Props) {
   const [tab, setTab] = useState<TabKey>("overview");
   const [funnelMode, setFunnelMode] = useState<"strict" | "loose">("strict");
   const [eventFilter, setEventFilter] = useState("");
@@ -55,7 +56,7 @@ export function ServiceDashboardView({ serviceId, serviceName, days, env }: Prop
     enabled: tab === "events",
   });
 
-  const snippet = generateTrackingSnippet(serviceId);
+  const snippet = generateTrackingSnippet(serviceId, writeKey);
 
   function copySnippet() {
     navigator.clipboard.writeText(snippet);

@@ -1,14 +1,18 @@
 export interface TrackerConfig {
-  /** Events ingest endpoint (e.g. "http://localhost:8090/api/v1/events" or "https://analytics.example.com/api/v1/events") */
+  /** Events ingest endpoint (e.g. "http://localhost:8090/api/v1/events") */
   endpoint: string;
   /** Registered service_id in My CMS */
   serviceId: string;
-  /** Override environment ("prod" | "dev" | "staging"). Defaults to auto-detection via hostname. */
+  /** Service write_key issued by My CMS */
+  writeKey?: string;
+  /** Override environment ("prod" | "dev" | "staging"). Defaults to hostname auto-detection. */
   env?: "prod" | "dev" | "staging";
   /** Flush interval in milliseconds (default: 5000) */
   flushIntervalMs?: number;
   /** Max events per batch before immediate flush (default: 10) */
   batchSize?: number;
+  /** Max queued events kept in memory on retry failure (default: 200) */
+  maxQueueSize?: number;
   /** Dedup window for identical event+path in ms (default: 1000) */
   dedupWindowMs?: number;
   /** Optional hook to mirror events to external analytics (e.g. Amplitude, PostHog) */
@@ -19,6 +23,9 @@ interface QueuedEvent {
   visitor_id: string;
   session_id: string;
   guest_token?: string;
+  client_event_id: string;
+  seq: number;
+  occurred_at: string;
   event_name: string;
   page_path: string;
   referrer?: string;
@@ -26,6 +33,7 @@ interface QueuedEvent {
   utm_medium?: string;
   utm_campaign?: string;
   properties: Record<string, unknown>;
+  _retries?: number;
 }
 
 let activeConfig: TrackerConfig | null = null;
@@ -34,17 +42,26 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let listenersBound = false;
 let lastKey = "";
 let lastTs = 0;
+let sessionSeq = 0;
+
+function randomId(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
 
 function getOrCreateId(storage: Storage, key: string, prefix: string): string {
   try {
     let id = storage.getItem(key);
     if (!id) {
-      id = `${prefix}_${crypto.randomUUID()}`;
+      id = `${prefix}_${randomId()}`;
       storage.setItem(key, id);
     }
     return id;
   } catch {
-    return `${prefix}_${Math.random().toString(36).slice(2)}`;
+    return `${prefix}_${randomId()}`;
   }
 }
 
@@ -57,13 +74,29 @@ function resolveEnv(cfg: TrackerConfig): string {
     : "prod";
 }
 
+function requeueFailed(events: QueuedEvent[]) {
+  if (!activeConfig) return;
+  const maxQueue = activeConfig.maxQueueSize ?? 200;
+  const retryable = events
+    .filter((e) => (e._retries ?? 0) < 2)
+    .map((e) => ({ ...e, _retries: (e._retries ?? 0) + 1 }));
+  if (retryable.length === 0) return;
+  queue = [...retryable, ...queue].slice(0, maxQueue);
+  if (!flushTimer) {
+    flushTimer = setTimeout(
+      () => flush(false),
+      (activeConfig.flushIntervalMs ?? 5_000) * 2
+    );
+  }
+}
+
 function bindLifecycle() {
   if (listenersBound || typeof window === "undefined") return;
   listenersBound = true;
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flush();
+    if (document.visibilityState === "hidden") flush(true);
   });
-  window.addEventListener("pagehide", flush);
+  window.addEventListener("pagehide", () => flush(true));
 }
 
 /**
@@ -75,35 +108,49 @@ export function initTracker(config: TrackerConfig): void {
 }
 
 /**
- * Immediately flush queued events using navigator.sendBeacon (text/plain, no CORS preflight).
+ * Flush queued events. Uses sendBeacon on page unload, or fetch with retry recovery during active sessions.
  */
-export function flush(): void {
+export function flush(preferBeacon = false): void {
   if (typeof window === "undefined" || !activeConfig || queue.length === 0) return;
-  const events = queue.splice(0, queue.length);
+  const batch = queue.splice(0, queue.length);
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
 
+  const wireEvents = batch.map(({ _retries: _, ...rest }) => rest);
   const body = JSON.stringify({
     service_id: activeConfig.serviceId,
+    write_key: activeConfig.writeKey,
     env: resolveEnv(activeConfig),
-    events,
+    events: wireEvents,
   });
 
-  const blob = new Blob([body], { type: "text/plain" });
-  if (!navigator.sendBeacon?.(activeConfig.endpoint, blob)) {
-    fetch(activeConfig.endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain" },
-      body,
-      keepalive: true,
-    }).catch(() => {});
+  if (preferBeacon && navigator.sendBeacon) {
+    const blob = new Blob([body], { type: "text/plain" });
+    if (navigator.sendBeacon(activeConfig.endpoint, blob)) {
+      return;
+    }
   }
+
+  fetch(activeConfig.endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body,
+    keepalive: true,
+  })
+    .then((res) => {
+      if (!res.ok && res.status >= 500) {
+        requeueFailed(batch);
+      }
+    })
+    .catch(() => {
+      requeueFailed(batch);
+    });
 }
 
 /**
- * Track a user event. Events are automatically batched and flushed on interval or page hide.
+ * Track a user event with client-side occurred_at timestamp, client_event_id, and session sequence number.
  */
 export function track(
   eventName: string,
@@ -124,11 +171,21 @@ export function track(
   lastKey = dedupKey;
   lastTs = now;
 
+  sessionSeq += 1;
   const params = new URLSearchParams(window.location.search);
+  const maxQueue = activeConfig.maxQueueSize ?? 200;
+
+  if (queue.length >= maxQueue) {
+    queue.shift();
+  }
+
   queue.push({
     visitor_id: getOrCreateId(window.localStorage, "cms_visitor_id", "v"),
     session_id: getOrCreateId(window.sessionStorage, "cms_session_id", "s"),
     guest_token: userId,
+    client_event_id: randomId(),
+    seq: sessionSeq,
+    occurred_at: new Date(now).toISOString(),
     event_name: eventName,
     page_path: window.location.pathname,
     referrer: document.referrer || undefined,
@@ -143,8 +200,8 @@ export function track(
   const limit = activeConfig.batchSize ?? 10;
   const interval = activeConfig.flushIntervalMs ?? 5_000;
   if (queue.length >= limit) {
-    flush();
+    flush(false);
   } else if (!flushTimer) {
-    flushTimer = setTimeout(flush, interval);
+    flushTimer = setTimeout(() => flush(false), interval);
   }
 }

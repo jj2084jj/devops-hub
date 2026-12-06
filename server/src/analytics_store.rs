@@ -5,7 +5,7 @@ use sqlx::{FromRow, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -22,6 +22,8 @@ pub struct AnalyticsEventRecord {
     pub visitor_id: String,
     pub session_id: Option<String>,
     pub guest_token: Option<String>,
+    pub client_event_id: Option<String>,
+    pub event_seq: Option<i32>,
     pub event_name: String,
     pub page_path: Option<String>,
     pub referrer: Option<String>,
@@ -31,6 +33,20 @@ pub struct AnalyticsEventRecord {
     pub properties: Value,
     pub user_agent: Option<String>,
     pub ip_hash: Option<String>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceAuthInfo {
+    pub write_key: String,
+    pub allowed_origins: Vec<String>,
+    pub is_active: bool,
+}
+
+#[derive(Clone)]
+struct CachedServiceAuth {
+    info: Option<ServiceAuthInfo>,
+    cached_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -141,11 +157,13 @@ pub struct AnalyticsStore {
     tx: Arc<RwLock<Option<mpsc::Sender<AnalyticsEventRecord>>>>,
     dropped_events: Arc<AtomicU64>,
     worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    auth_cache: Arc<RwLock<HashMap<String, CachedServiceAuth>>>,
 }
 
 impl AnalyticsStore {
     pub fn new(pool: Option<PgPool>) -> Self {
         let dropped_events = Arc::new(AtomicU64::new(0));
+        let auth_cache = Arc::new(RwLock::new(HashMap::new()));
         if let Some(pg_pool) = pool.clone() {
             let (tx, rx) = mpsc::channel::<AnalyticsEventRecord>(QUEUE_CAPACITY);
             let handle = tokio::spawn(run_batch_worker(pg_pool, rx));
@@ -154,6 +172,7 @@ impl AnalyticsStore {
                 tx: Arc::new(RwLock::new(Some(tx))),
                 dropped_events,
                 worker_handle: Arc::new(Mutex::new(Some(handle))),
+                auth_cache,
             }
         } else {
             Self {
@@ -161,8 +180,51 @@ impl AnalyticsStore {
                 tx: Arc::new(RwLock::new(None)),
                 dropped_events,
                 worker_handle: Arc::new(Mutex::new(None)),
+                auth_cache,
             }
         }
+    }
+
+    /// 30초 TTL 캐시로 서비스 인증 정보(write_key, allowed_origins, is_active) 조회
+    pub async fn get_service_auth(&self, service_id: &str) -> Option<ServiceAuthInfo> {
+        const AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
+        if let Ok(cache) = self.auth_cache.read() {
+            if let Some(entry) = cache.get(service_id) {
+                if entry.cached_at.elapsed() < AUTH_CACHE_TTL {
+                    return entry.info.clone();
+                }
+            }
+        }
+
+        let pool = self.pool.as_ref()?;
+        let row: Option<(String, Value, bool)> = sqlx::query_as(
+            "SELECT write_key, allowed_origins, is_active FROM services WHERE id = $1",
+        )
+        .bind(service_id)
+        .fetch_optional(pool)
+        .await
+        .ok()?;
+
+        let info = row.map(|(write_key, origins_val, is_active)| {
+            let allowed_origins: Vec<String> =
+                serde_json::from_value(origins_val).unwrap_or_default();
+            ServiceAuthInfo {
+                write_key,
+                allowed_origins,
+                is_active,
+            }
+        });
+
+        if let Ok(mut cache) = self.auth_cache.write() {
+            cache.insert(
+                service_id.to_string(),
+                CachedServiceAuth {
+                    info: info.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        info
     }
 
     pub fn is_connected(&self) -> bool {
@@ -273,7 +335,7 @@ impl AnalyticsStore {
         is_active: bool,
     ) -> Result<ServiceRecord, String> {
         let pool = self.pool.as_ref().ok_or("PostgreSQL 미연결 상태입니다.")?;
-        sqlx::query_as::<_, ServiceRecord>(
+        let saved = sqlx::query_as::<_, ServiceRecord>(
             r#"
             INSERT INTO services (
                 id, name, write_key, allowed_origins, funnel_steps, config, is_active
@@ -300,7 +362,12 @@ impl AnalyticsStore {
         .bind(is_active)
         .fetch_one(pool)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+        if let Ok(mut cache) = self.auth_cache.write() {
+            cache.remove(id);
+        }
+        Ok(saved)
     }
 
     // ---------------- Admin Analytics Queries ----------------
@@ -552,11 +619,11 @@ impl AnalyticsStore {
             SELECT visitor_id, event_name
             FROM analytics_events
             WHERE service_id = $1
-              AND created_at >= NOW() - make_interval(days => $2)
+              AND occurred_at >= NOW() - make_interval(days => $2)
               AND ($3 = 'all' OR env = $3)
               AND is_bot = FALSE
               AND event_name = ANY($4)
-            ORDER BY visitor_id ASC, created_at ASC
+            ORDER BY visitor_id ASC, occurred_at ASC, COALESCE(event_seq, 0) ASC, id ASC
             "#,
         )
         .bind(service_id)
@@ -726,10 +793,10 @@ async fn flush_batch(pool: &PgPool, buffer: &mut Vec<AnalyticsEventRecord>) {
             r#"
             INSERT INTO analytics_events (
                 service_id, env, is_bot, visitor_id, session_id, guest_token,
-                event_name, page_path, referrer, utm_source, utm_medium, utm_campaign,
-                properties, user_agent, ip_hash
+                client_event_id, event_seq, event_name, page_path, referrer,
+                utm_source, utm_medium, utm_campaign, properties, user_agent, ip_hash, occurred_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             "#,
         )
         .bind(&ev.service_id)
@@ -738,6 +805,8 @@ async fn flush_batch(pool: &PgPool, buffer: &mut Vec<AnalyticsEventRecord>) {
         .bind(&ev.visitor_id)
         .bind(&ev.session_id)
         .bind(&ev.guest_token)
+        .bind(&ev.client_event_id)
+        .bind(ev.event_seq)
         .bind(&ev.event_name)
         .bind(&ev.page_path)
         .bind(&ev.referrer)
@@ -747,6 +816,7 @@ async fn flush_batch(pool: &PgPool, buffer: &mut Vec<AnalyticsEventRecord>) {
         .bind(&ev.properties)
         .bind(&ev.user_agent)
         .bind(&ev.ip_hash)
+        .bind(ev.occurred_at)
         .execute(&mut *tx)
         .await
         {

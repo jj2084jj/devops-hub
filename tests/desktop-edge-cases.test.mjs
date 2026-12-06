@@ -207,3 +207,12 @@ test("TC-11 (블랙박스): 독립 CMS 서버(:8090) 관리자 로그인 및 트
   );
   assert.equal(overviewRes.status, 200);
 });
+
+test("TC-12 (보안): 프로세스 소유권 검증이 외부 cwd 프로세스 강제 종료를 차단", () => {
+  const check = ops.verifyProcessOwnership(process.pid, {
+    id: "other-project",
+    port: 9999,
+    cwd: "/definitely/different/project/path",
+  });
+  assert.equal(check.allowed, false, "cwd가 다른 외부 프로세스는 종료가 차단되어야 합니다.");
+});

@@ -125,13 +125,13 @@ function registerIpc() {
   ipcMain.handle("ops:stop", async (_e, id) => {
     const srv = loadServers().find((s) => s.id === id);
     if (!srv) throw new Error("등록되지 않은 서비스입니다.");
-    return stopServerByPort(srv.port);
+    return stopServerByPort(srv.port, srv);
   });
 
   ipcMain.handle("ops:restart", async (_e, id) => {
     const srv = loadServers().find((s) => s.id === id);
     if (!srv) throw new Error("등록되지 않은 서비스입니다.");
-    await stopServerByPort(srv.port);
+    await stopServerByPort(srv.port, srv);
     await sleep(600);
     return startServer(srv);
   });

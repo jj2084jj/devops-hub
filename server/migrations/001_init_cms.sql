@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS analytics_events (
     visitor_id VARCHAR(128) NOT NULL,
     session_id VARCHAR(128),
     guest_token VARCHAR(128),
+    client_event_id VARCHAR(64),
+    event_seq INT,
     event_name VARCHAR(64) NOT NULL,
     page_path VARCHAR(256),
     referrer VARCHAR(512),
@@ -29,8 +31,15 @@ CREATE TABLE IF NOT EXISTS analytics_events (
     properties JSONB NOT NULL DEFAULT '{}'::jsonb,
     user_agent VARCHAR(512),
     ip_hash VARCHAR(64),
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 기존 테이블 무중단 업그레이드용 멱등 컬럼 추가
+ALTER TABLE analytics_events
+    ADD COLUMN IF NOT EXISTS client_event_id VARCHAR(64),
+    ADD COLUMN IF NOT EXISTS event_seq INT,
+    ADD COLUMN IF NOT EXISTS occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_created
     ON analytics_events (service_id, created_at DESC);
@@ -38,8 +47,8 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_created
 CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_name_created
     ON analytics_events (service_id, event_name, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_visitor_created
-    ON analytics_events (service_id, visitor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_visitor_occurred
+    ON analytics_events (service_id, visitor_id, occurred_at ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS analytics_daily_rollups (
     event_date_kst DATE NOT NULL,
@@ -56,7 +65,7 @@ CREATE TABLE IF NOT EXISTS analytics_daily_rollups (
 
 CREATE OR REPLACE VIEW v_analytics_daily_summary AS
 SELECT
-    (created_at AT TIME ZONE 'Asia/Seoul')::date AS event_date_kst,
+    (occurred_at AT TIME ZONE 'Asia/Seoul')::date AS event_date_kst,
     service_id,
     event_name,
     COUNT(*) AS total_events,

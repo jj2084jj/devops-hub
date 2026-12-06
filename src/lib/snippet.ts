@@ -1,18 +1,21 @@
 import { API_BASE } from "./api";
 
-export function generateTrackingSnippet(serviceId: string): string {
-  return `// 방법 1: npm 패키지 사용 (권장)
-// npm install my-cms-tracker
+export function generateTrackingSnippet(
+  serviceId: string,
+  writeKey = "YOUR_WRITE_KEY"
+): string {
+  return `// npm install my-cms-tracker
 import { initTracker, track } from "my-cms-tracker";
 
 initTracker({
   endpoint: "${API_BASE}/api/v1/events",
   serviceId: "${serviceId}",
-  // 추후 Amplitude 등 외부 분석 툴 병행 시:
+  writeKey: "${writeKey}",
+  // 선택: 외부 분석 툴 병행 시
   // onTrack: (name, props) => amplitude.track(name, props),
 });
 
-// 사용 예시
+// 사용 예시 (occurred_at · client_event_id · seq 자동 포함)
 track("page_view", { path: window.location.pathname });
 track("core_action", { plan: "free" });
 `;
