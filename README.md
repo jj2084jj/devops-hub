@@ -8,6 +8,7 @@
 [![Tracker SDK](https://img.shields.io/badge/SDK-my--cms--tracker%20(3.5KB)-6366f1)](packages/tracker)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](#license)
 
+개인 로컬 프로젝트를 위해 구성한 devops-hub 입니다. 
 여러 사이드 프로젝트와 웹 서비스를 운영할 때마다 분석 툴을 따로 세팅하고 터미널을 여러 개 띄워 관리하는 번거로움을 없애기 위해 만들었습니다.  
 **코드 수정 없이 UI에서 새 서비스를 등록**하면 즉시 대시보드와 트래킹 스니펫이 생성되며, 처음 설치하는 사용자를 위한 **게임식 풀스크린 스포트라이트 온보딩**을 기본 제공합니다.
 
