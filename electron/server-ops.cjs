@@ -183,20 +183,24 @@ function getProcessCwd(pid) {
 }
 
 /**
- * 종료 전 프로세스 소유권 검증: DevOps Hub가 직접 시작한 PID이거나, 실제 cwd가 등록된 srv.cwd와 일치해야만 종료 허용
+ * 종료 전 프로세스 소유권 검증:
+ * - 실제 프로세스 cwd가 등록된 srv.cwd와 일치(또는 하위 경로)해야 함 (PID 재사용 공격 방어)
+ * - managed PID 기록이 있더라도 cwd가 다른 외부 프로세스로 바뀌었으면 차단
  */
 function verifyProcessOwnership(pid, srv) {
   if (!srv) return { allowed: false, reason: "서비스 메타데이터가 없습니다." };
   const state = loadRuntimeState();
-  if (state[srv.id] && state[srv.id].pid === pid) {
-    return { allowed: true, reason: "managed_pid" };
-  }
+  const isRecordedPid = Boolean(state[srv.id] && state[srv.id].pid === pid);
   const actualCwd = getProcessCwd(pid);
+
   if (actualCwd && srv.cwd) {
     const normActual = path.resolve(actualCwd);
     const normExpected = path.resolve(srv.cwd);
     if (normActual === normExpected || normActual.startsWith(normExpected + path.sep)) {
-      return { allowed: true, reason: "matched_cwd" };
+      return {
+        allowed: true,
+        reason: isRecordedPid ? "managed_pid_and_cwd" : "matched_cwd",
+      };
     }
     return {
       allowed: false,
@@ -213,16 +217,20 @@ async function stopServerByPort(port, srv = null) {
   const pids = getListeningPids(port);
   if (pids.length === 0) return { stopped: false, pids: [] };
 
+  const verifiedPids = new Set();
   if (srv) {
     for (const pid of pids) {
       const check = verifyProcessOwnership(pid, srv);
       if (!check.allowed) {
         throw new Error(check.reason);
       }
+      verifiedPids.add(pid);
     }
+  } else {
+    for (const pid of pids) verifiedPids.add(pid);
   }
 
-  for (const pid of pids) {
+  for (const pid of verifiedPids) {
     try {
       process.kill(pid, "SIGTERM");
     } catch {
@@ -232,12 +240,18 @@ async function stopServerByPort(port, srv = null) {
 
   for (let i = 0; i < 10; i++) {
     await sleep(200);
-    if (getListeningPids(port).length === 0) {
-      return { stopped: true, pids };
+    const remaining = getListeningPids(port).filter((p) => verifiedPids.has(p));
+    if (remaining.length === 0) {
+      return { stopped: true, pids: [...verifiedPids] };
     }
   }
 
-  for (const pid of getListeningPids(port)) {
+  // SIGKILL 단계: 최초 소유권 검증을 통과한 PID 교집합 + cwd 재검증 통과 시에만 강제 종료
+  const stillListening = getListeningPids(port).filter((p) => verifiedPids.has(p));
+  for (const pid of stillListening) {
+    if (srv && !verifyProcessOwnership(pid, srv).allowed) {
+      continue;
+    }
     try {
       process.kill(pid, "SIGKILL");
     } catch {
@@ -245,7 +259,7 @@ async function stopServerByPort(port, srv = null) {
     }
   }
   await sleep(200);
-  return { stopped: true, pids };
+  return { stopped: true, pids: [...verifiedPids] };
 }
 
 function startServer(srv) {

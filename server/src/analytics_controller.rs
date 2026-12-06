@@ -8,18 +8,63 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
 
 use crate::analytics_store::{AnalyticsEventRecord, AnalyticsStore, ServiceAuthInfo};
 
 const MAX_BATCH_SIZE: usize = 50;
 const MAX_PROPERTIES_BYTES: usize = 4_096;
+const RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(10);
+const RATE_LIMIT_MAX_REQS: u32 = 120;
+const RATE_LIMIT_MAX_KEYS: usize = 10_000;
+
+#[derive(Clone)]
+pub struct IpRateLimiter {
+    buckets: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
+    max_reqs: u32,
+}
+
+impl IpRateLimiter {
+    pub fn new(max_reqs: u32) -> Self {
+        Self {
+            buckets: Arc::new(RwLock::new(HashMap::new())),
+            max_reqs,
+        }
+    }
+
+    pub fn allow(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.write() else {
+            return true;
+        };
+        if map.len() >= RATE_LIMIT_MAX_KEYS {
+            map.retain(|_, (_, started)| now.duration_since(*started) < RATE_LIMIT_WINDOW);
+            if map.len() >= RATE_LIMIT_MAX_KEYS {
+                map.clear();
+            }
+        }
+        let entry = map.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(entry.1) >= RATE_LIMIT_WINDOW {
+            *entry = (1, now);
+            return true;
+        }
+        if entry.0 >= self.max_reqs {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+}
 
 #[derive(Clone)]
 pub struct AnalyticsState {
     pub store: AnalyticsStore,
     pub ip_salt: String,
     pub enforce_write_key: bool,
+    pub rate_limiter: IpRateLimiter,
 }
 
 impl AnalyticsState {
@@ -28,6 +73,7 @@ impl AnalyticsState {
             store,
             ip_salt,
             enforce_write_key,
+            rate_limiter: IpRateLimiter::new(RATE_LIMIT_MAX_REQS),
         }
     }
 }
@@ -261,9 +307,9 @@ fn normalize_events(
             if event_name.is_empty() {
                 return None;
             }
-            let service_id = normalize_service_id(
-                item.service_id.or_else(|| default_service_id.clone()),
-            );
+            // P0 보안 경계: 배치 요청의 개별 이벤트가 service_id를 임의로 덮어쓰지 못하도록
+            // 인증을 통과할 대표 primary_service_id를 모든 이벤트에 강제 적용합니다.
+            let service_id = primary_service_id.clone();
             let env = normalize_env(item.env.or_else(|| default_env.clone()));
             let visitor_id = clean_opt(item.visitor_id, 128)
                 .unwrap_or_else(|| format!("anon_{}", Uuid::new_v4().simple()));
@@ -324,6 +370,19 @@ pub async fn track_events(
         .filter(|s| !s.is_empty());
 
     let ip_hash = extract_client_ip(&headers).map(|ip| hash_ip(&state.ip_salt, &ip));
+    let rate_key = ip_hash.as_deref().unwrap_or("local");
+    if !state.rate_limiter.allow(rate_key) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(TrackEventResponse {
+                accepted: 0,
+                queued: 0,
+                dropped: 0,
+                error: Some("요청 한도를 초과했습니다. 잠시 후 다시 시도하세요.".into()),
+            }),
+        );
+    }
+
     let (primary_service_id, body_write_key, events) =
         normalize_events(payload, user_agent, ip_hash);
 
@@ -469,5 +528,32 @@ mod tests {
         let big = "a".repeat(5000);
         let res = sanitize_properties(Some(json!({ "blob": big })));
         assert_eq!(res["_truncated"], json!(true));
+    }
+
+    #[test]
+    fn batch_forces_authenticated_service_id_on_all_items() {
+        let batch_json = r#"{
+            "service_id": "service-a",
+            "write_key": "wk_a",
+            "events": [
+                { "service_id": "service-b-spoofed", "event_name": "page_view" },
+                { "event_name": "cta_click" }
+            ]
+        }"#;
+        let parsed: TrackEventRequest = serde_json::from_str(batch_json).unwrap();
+        let (primary_sid, _, events) = normalize_events(parsed, None, None);
+        assert_eq!(primary_sid, "service-a");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].service_id, "service-a");
+        assert_eq!(events[1].service_id, "service-a");
+    }
+
+    #[test]
+    fn rate_limiter_blocks_after_threshold() {
+        let limiter = IpRateLimiter::new(2);
+        assert!(limiter.allow("ip_1"));
+        assert!(limiter.allow("ip_1"));
+        assert!(!limiter.allow("ip_1"));
+        assert!(limiter.allow("ip_2"));
     }
 }

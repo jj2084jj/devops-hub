@@ -5,10 +5,13 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 use crate::analytics_store::{
     AnalyticsStore, EventLogRow, FunnelResponse, PortfolioOverview, ServiceOverview, ServiceRecord,
@@ -94,12 +97,23 @@ fn default_true() -> bool {
     true
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn sign_token(secret: &str, exp_unix: i64) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(secret.as_bytes());
-    hasher.update(b":cms:");
-    hasher.update(exp_unix.to_string().as_bytes());
-    let sig = hex::encode(hasher.finalize());
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"devops-hub-admin-v1:");
+    mac.update(exp_unix.to_string().as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
     format!("{}.{}", exp_unix, sig)
 }
 
@@ -114,7 +128,7 @@ fn verify_token(secret: &str, token: &str) -> bool {
         return false;
     }
     let expected = sign_token(secret, exp_unix);
-    expected == format!("{}.{}", exp_unix, sig)
+    constant_time_eq(expected.as_bytes(), format!("{}.{}", exp_unix, sig).as_bytes())
 }
 
 fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

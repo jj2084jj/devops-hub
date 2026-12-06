@@ -50,6 +50,10 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_name_created
 CREATE INDEX IF NOT EXISTS idx_analytics_events_svc_visitor_occurred
     ON analytics_events (service_id, visitor_id, occurred_at ASC, id ASC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_analytics_events_idempotency
+    ON analytics_events (service_id, client_event_id)
+    WHERE client_event_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS analytics_daily_rollups (
     event_date_kst DATE NOT NULL,
     service_id VARCHAR(64) NOT NULL,

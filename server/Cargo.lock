@@ -283,6 +283,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "hex",
+ "hmac",
  "serde",
  "serde_json",
  "sha2",

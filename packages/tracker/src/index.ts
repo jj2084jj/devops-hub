@@ -139,9 +139,16 @@ export function flush(preferBeacon = false): void {
     body,
     keepalive: true,
   })
-    .then((res) => {
-      if (!res.ok && res.status >= 500) {
+    .then(async (res) => {
+      if (res.status === 429 || res.status >= 500) {
         requeueFailed(batch);
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && typeof data.dropped === "number" && data.dropped > 0) {
+          requeueFailed(batch.slice(-data.dropped));
+        }
       }
     })
     .catch(() => {

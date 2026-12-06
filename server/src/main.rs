@@ -3,10 +3,10 @@ mod analytics_controller;
 mod analytics_store;
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::{
         header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
-        HeaderName, HeaderValue, Method,
+        HeaderName, HeaderValue, Method, StatusCode,
     },
     routing::{get, post},
     Json, Router,
@@ -49,6 +49,24 @@ fn build_admin_cors() -> CorsLayer {
 
 async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "service": "devops-hub-server" }))
+}
+
+async fn readiness(State(state): State<AnalyticsState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db_ok = state.store.ping_db().await;
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "ready": db_ok,
+            "db_ok": db_ok,
+            "dropped_events": state.store.dropped_count(),
+            "failed_batches": state.store.failed_batches_count(),
+        })),
+    )
 }
 
 async fn shutdown_signal() {
@@ -140,6 +158,9 @@ async fn main() {
 
     let store = AnalyticsStore::new(pg_pool);
     if let Err(err) = store.ensure_schema().await {
+        if is_prod {
+            panic!("CMS 스키마 초기화 실패 (production 모드에서 기동 중단): {}", err);
+        }
         warn!("CMS 스키마 초기화 실패: {}", err);
     } else if store.is_connected() {
         info!("DevOps Hub 스키마 준비 완료");
@@ -162,6 +183,7 @@ async fn main() {
 
     let public_routes = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/ready", get(readiness))
         .route(
             "/api/v1/events",
             post(track_events).layer(DefaultBodyLimit::max(32 * 1024)),

@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -13,6 +13,9 @@ use tracing::{info, warn};
 const QUEUE_CAPACITY: usize = 10_000;
 const BATCH_MAX_SIZE: usize = 100;
 const FLUSH_INTERVAL_MS: u64 = 1_000;
+const AUTH_CACHE_MAX_ENTRIES: usize = 1_000;
+const AUTH_CACHE_TTL_POSITIVE: Duration = Duration::from_secs(30);
+const AUTH_CACHE_TTL_NEGATIVE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct AnalyticsEventRecord {
@@ -156,6 +159,7 @@ pub struct AnalyticsStore {
     pool: Option<PgPool>,
     tx: Arc<RwLock<Option<mpsc::Sender<AnalyticsEventRecord>>>>,
     dropped_events: Arc<AtomicU64>,
+    failed_batches: Arc<AtomicU64>,
     worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     auth_cache: Arc<RwLock<HashMap<String, CachedServiceAuth>>>,
 }
@@ -163,14 +167,21 @@ pub struct AnalyticsStore {
 impl AnalyticsStore {
     pub fn new(pool: Option<PgPool>) -> Self {
         let dropped_events = Arc::new(AtomicU64::new(0));
+        let failed_batches = Arc::new(AtomicU64::new(0));
         let auth_cache = Arc::new(RwLock::new(HashMap::new()));
         if let Some(pg_pool) = pool.clone() {
             let (tx, rx) = mpsc::channel::<AnalyticsEventRecord>(QUEUE_CAPACITY);
-            let handle = tokio::spawn(run_batch_worker(pg_pool, rx));
+            let handle = tokio::spawn(run_batch_worker(
+                pg_pool,
+                rx,
+                dropped_events.clone(),
+                failed_batches.clone(),
+            ));
             Self {
                 pool,
                 tx: Arc::new(RwLock::new(Some(tx))),
                 dropped_events,
+                failed_batches,
                 worker_handle: Arc::new(Mutex::new(Some(handle))),
                 auth_cache,
             }
@@ -179,18 +190,23 @@ impl AnalyticsStore {
                 pool: None,
                 tx: Arc::new(RwLock::new(None)),
                 dropped_events,
+                failed_batches,
                 worker_handle: Arc::new(Mutex::new(None)),
                 auth_cache,
             }
         }
     }
 
-    /// 30초 TTL 캐시로 서비스 인증 정보(write_key, allowed_origins, is_active) 조회
+    /// 최대 1,000건 상한 TTL 캐시로 서비스 인증 정보 조회 (미등록 서비스는 5초 짧은 음수 캐시)
     pub async fn get_service_auth(&self, service_id: &str) -> Option<ServiceAuthInfo> {
-        const AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
         if let Ok(cache) = self.auth_cache.read() {
             if let Some(entry) = cache.get(service_id) {
-                if entry.cached_at.elapsed() < AUTH_CACHE_TTL {
+                let ttl = if entry.info.is_some() {
+                    AUTH_CACHE_TTL_POSITIVE
+                } else {
+                    AUTH_CACHE_TTL_NEGATIVE
+                };
+                if entry.cached_at.elapsed() < ttl {
                     return entry.info.clone();
                 }
             }
@@ -216,6 +232,25 @@ impl AnalyticsStore {
         });
 
         if let Ok(mut cache) = self.auth_cache.write() {
+            if cache.len() >= AUTH_CACHE_MAX_ENTRIES {
+                cache.retain(|_, v| {
+                    let ttl = if v.info.is_some() {
+                        AUTH_CACHE_TTL_POSITIVE
+                    } else {
+                        AUTH_CACHE_TTL_NEGATIVE
+                    };
+                    v.cached_at.elapsed() < ttl
+                });
+                if cache.len() >= AUTH_CACHE_MAX_ENTRIES {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+            }
             cache.insert(
                 service_id.to_string(),
                 CachedServiceAuth {
@@ -233,6 +268,21 @@ impl AnalyticsStore {
 
     pub fn dropped_count(&self) -> u64 {
         self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    pub fn failed_batches_count(&self) -> u64 {
+        self.failed_batches.load(Ordering::Relaxed)
+    }
+
+    /// Readiness 프로브용 실제 DB SELECT 1 헬스체크
+    pub async fn ping_db(&self) -> bool {
+        let Some(ref pool) = self.pool else {
+            return false;
+        };
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(pool)
+            .await
+            .is_ok()
     }
 
     /// 001 마이그레이션 멱등 초기화
@@ -743,7 +793,12 @@ pub fn compute_funnel_counts(steps: &[String], sorted_rows: &[(String, String)],
     counts
 }
 
-async fn run_batch_worker(pool: PgPool, mut rx: mpsc::Receiver<AnalyticsEventRecord>) {
+async fn run_batch_worker(
+    pool: PgPool,
+    mut rx: mpsc::Receiver<AnalyticsEventRecord>,
+    dropped_events: Arc<AtomicU64>,
+    failed_batches: Arc<AtomicU64>,
+) {
     let mut buffer: Vec<AnalyticsEventRecord> = Vec::with_capacity(BATCH_MAX_SIZE);
     let mut ticker = tokio::time::interval(Duration::from_millis(FLUSH_INTERVAL_MS));
 
@@ -754,80 +809,84 @@ async fn run_batch_worker(pool: PgPool, mut rx: mpsc::Receiver<AnalyticsEventRec
                     Some(ev) => {
                         buffer.push(ev);
                         if buffer.len() >= BATCH_MAX_SIZE {
-                            flush_batch(&pool, &mut buffer).await;
+                            flush_batch(&pool, &mut buffer, &dropped_events, &failed_batches).await;
                         }
                     }
                     None => {
-                        // 채널이 닫힘 -> 잔여 이벤트 최종 Flush 후 종료
-                        flush_batch(&pool, &mut buffer).await;
+                        flush_batch(&pool, &mut buffer, &dropped_events, &failed_batches).await;
                         break;
                     }
                 }
             }
             _ = ticker.tick() => {
                 if !buffer.is_empty() {
-                    flush_batch(&pool, &mut buffer).await;
+                    flush_batch(&pool, &mut buffer, &dropped_events, &failed_batches).await;
                 }
             }
         }
     }
 }
 
-async fn flush_batch(pool: &PgPool, buffer: &mut Vec<AnalyticsEventRecord>) {
+async fn execute_bulk_insert(pool: &PgPool, batch: &[AnalyticsEventRecord]) -> Result<(), sqlx::Error> {
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "INSERT INTO analytics_events (
+            service_id, env, is_bot, visitor_id, session_id, guest_token,
+            client_event_id, event_seq, event_name, page_path, referrer,
+            utm_source, utm_medium, utm_campaign, properties, user_agent, ip_hash, occurred_at
+        ) ",
+    );
+
+    qb.push_values(batch, |mut b, ev| {
+        b.push_bind(&ev.service_id)
+            .push_bind(&ev.env)
+            .push_bind(ev.is_bot)
+            .push_bind(&ev.visitor_id)
+            .push_bind(&ev.session_id)
+            .push_bind(&ev.guest_token)
+            .push_bind(&ev.client_event_id)
+            .push_bind(ev.event_seq)
+            .push_bind(&ev.event_name)
+            .push_bind(&ev.page_path)
+            .push_bind(&ev.referrer)
+            .push_bind(&ev.utm_source)
+            .push_bind(&ev.utm_medium)
+            .push_bind(&ev.utm_campaign)
+            .push_bind(&ev.properties)
+            .push_bind(&ev.user_agent)
+            .push_bind(&ev.ip_hash)
+            .push_bind(ev.occurred_at);
+    });
+
+    qb.push(" ON CONFLICT (service_id, client_event_id) WHERE client_event_id IS NOT NULL DO NOTHING");
+    qb.build().execute(pool).await?;
+    Ok(())
+}
+
+async fn flush_batch(
+    pool: &PgPool,
+    buffer: &mut Vec<AnalyticsEventRecord>,
+    dropped_events: &Arc<AtomicU64>,
+    failed_batches: &Arc<AtomicU64>,
+) {
     if buffer.is_empty() {
         return;
     }
     let batch = std::mem::take(buffer);
     let len = batch.len();
 
-    let mut tx = match pool.begin().await {
-        Ok(tx) => tx,
-        Err(err) => {
-            warn!("analytics 배치 트랜잭션 시작 실패 ({}건 드롭): {}", len, err);
-            return;
+    if let Err(first_err) = execute_bulk_insert(pool, &batch).await {
+        warn!("Bulk INSERT 1차 실패 ({}건), 300ms 후 1회 재시도: {}", len, first_err);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Err(second_err) = execute_bulk_insert(pool, &batch).await {
+            failed_batches.fetch_add(1, Ordering::Relaxed);
+            dropped_events.fetch_add(len as u64, Ordering::Relaxed);
+            warn!(
+                "Bulk INSERT 재시도 최종 실패 ({}건 유실, 누적 실패 배치: {}): {}",
+                len,
+                failed_batches.load(Ordering::Relaxed),
+                second_err
+            );
         }
-    };
-
-    for ev in &batch {
-        if let Err(err) = sqlx::query(
-            r#"
-            INSERT INTO analytics_events (
-                service_id, env, is_bot, visitor_id, session_id, guest_token,
-                client_event_id, event_seq, event_name, page_path, referrer,
-                utm_source, utm_medium, utm_campaign, properties, user_agent, ip_hash, occurred_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-            "#,
-        )
-        .bind(&ev.service_id)
-        .bind(&ev.env)
-        .bind(ev.is_bot)
-        .bind(&ev.visitor_id)
-        .bind(&ev.session_id)
-        .bind(&ev.guest_token)
-        .bind(&ev.client_event_id)
-        .bind(ev.event_seq)
-        .bind(&ev.event_name)
-        .bind(&ev.page_path)
-        .bind(&ev.referrer)
-        .bind(&ev.utm_source)
-        .bind(&ev.utm_medium)
-        .bind(&ev.utm_campaign)
-        .bind(&ev.properties)
-        .bind(&ev.user_agent)
-        .bind(&ev.ip_hash)
-        .bind(ev.occurred_at)
-        .execute(&mut *tx)
-        .await
-        {
-            warn!("analytics 이벤트 INSERT 실패: {}", err);
-            let _ = tx.rollback().await;
-            return;
-        }
-    }
-
-    if let Err(err) = tx.commit().await {
-        warn!("analytics 배치 커밋 실패 ({}건): {}", len, err);
     }
 }
 
