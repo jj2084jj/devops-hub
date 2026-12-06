@@ -102,7 +102,7 @@ const PAGE_TOURS: Record<OnboardingPageKey, TourStep[]> = {
       badge: "STEP 2 · 실시간 데이터 뷰",
       title: "선택한 탭의 차트와 스니펫이 여기 표시됩니다",
       description:
-        "[연동 스니펫] 탭에서 npm install my-cms-tracker 코드를 복사해 서비스에 붙이면 바로 데이터가 들어옵니다!",
+        "[연동 스니펫] 탭에서 npm install devops-hub-tracker 코드를 복사해 서비스에 붙이면 바로 데이터가 들어옵니다!",
     },
   ],
 };

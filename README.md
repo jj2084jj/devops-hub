@@ -1,4 +1,4 @@
-# My CMS
+# DevOps Hub
 
 > **멀티 서비스 사용자 행동 트래킹(퍼널 · UTM · 실시간 여정) + 로컬/상용 서버 원클릭 관리를 하나로 통합한 오픈소스 macOS 데스크탑 앱 & Rust 백엔드**
 
@@ -52,20 +52,20 @@ flowchart LR
         S1["SaaS Web App"]
         S2["AI Studio"]
         S3["Landing & Docs"]
-        SDK["my-cms-tracker SDK\n(5초/10건 배치 · sendBeacon · 3.5KB)"]
+        SDK["devops-hub-tracker SDK\n(5초/10건 배치 · sendBeacon · 3.5KB)"]
         S1 --> SDK
         S2 --> SDK
         S3 --> SDK
     end
 
-    subgraph DesktopApp["My CMS.app (Electron + React + Vite)"]
+    subgraph DesktopApp["DevOps Hub.app (Electron + React + Vite)"]
         UI["대시보드 UI\n(TanStack Query + Recharts)"]
         Ops["Desktop Ops IPC\n(TCP Probe + Process Control)"]
         LocalHTTP["내장 정적 서버\n(localhost:5174)"]
         LocalHTTP --> UI
     end
 
-    subgraph RustServer["my_cms_server (Rust / Axum :8090)"]
+    subgraph RustServer["devops_hub_server (Rust / Axum :8090)"]
         direction TB
         subgraph Ingest["Public Ingest Plane"]
             EvAPI["POST /api/v1/events\n(32KB 제한 · text/plain 지원)"]
@@ -81,7 +81,7 @@ flowchart LR
         end
     end
 
-    subgraph DB["PostgreSQL 16 (my_cms_db)"]
+    subgraph DB["PostgreSQL 16 (devops_hub_db)"]
         T1["services (레지스트리 · 퍼널 설정)"]
         T2["analytics_events (원본 이벤트)"]
         T3["analytics_daily_rollups (일별 집계)"]
@@ -100,9 +100,9 @@ flowchart LR
 | 영역 | 동작 방식 및 엣지케이스 방어 |
 |---|---|
 | **비동기 배치 수집** | `POST /api/v1/events`는 이벤트를 `bounded(10,000)` 메모리 큐에 `try_send()`로 즉시 넣고 `202 Accepted`를 반환합니다. 백그라운드 워커가 1초 또는 100건 단위로 Bulk INSERT하며, 서버 종료(`SIGTERM`/`Ctrl+C`) 시 잔여 이벤트를 최대 5초간 안전하게 Flush합니다. |
-| **무프리플라이트 전송 & 실패 복구** | `my-cms-tracker` SDK는 활성 세션 중 `fetch(keepalive)` 실패 시 최대 2회 큐 재적재로 복구하며, 페이지 이탈 시 `navigator.sendBeacon(..., text/plain)`으로 유실을 최소화합니다. (단, 브라우저 강제 종료·서버 비정상 중단 시 메모리 버퍼 특성상 일부 유실 가능) |
+| **무프리플라이트 전송 & 실패 복구** | `devops-hub-tracker` SDK는 활성 세션 중 `fetch(keepalive)` 실패 시 최대 2회 큐 재적재로 복구하며, 페이지 이탈 시 `navigator.sendBeacon(..., text/plain)`으로 유실을 최소화합니다. (단, 브라우저 강제 종료·서버 비정상 중단 시 메모리 버퍼 특성상 일부 유실 가능) |
 | **서비스 키 & Origin 검증** | `POST /api/v1/events`는 30초 TTL 캐시로 등록된 `service_id`, `write_key`, `allowed_origins`, `is_active`를 검증해 미등록·오염 트래픽을 차단합니다. (`CMS_ENV=production`에서는 기본 비밀번호·시크릿·DB 미연결 시 Fail-Fast 종료) |
-| **프로세스 소유권 검증** | 서버 중지 전 My CMS가 직접 시작한 PID 또는 실제 프로세스의 작업 디렉터리(`cwd`) 일치 여부를 확인해, 등록되지 않은 외부 프로세스가 우연히 종료되는 사고를 방지합니다. |
+| **프로세스 소유권 검증** | 서버 중지 전 DevOps Hub가 직접 시작한 PID 또는 실제 프로세스의 작업 디렉터리(`cwd`) 일치 여부를 확인해, 등록되지 않은 외부 프로세스가 우연히 종료되는 사고를 방지합니다. |
 | **Strict 퍼널 (`occurred_at` 기반)** | SDK가 전송하는 `occurred_at`·`client_event_id`·세션 순번(`seq`) 기준으로 시간순 통과 여부를 검증해 네트워크 지연이나 배치 도착 순서 변경에도 단계 역전을 방지합니다. |
 | **논블로킹 서버 제어** | 데스크탑 앱은 `127.0.0.1` + `::1` 병렬 TCP 소켓 프로브와 비동기 일괄 `lsof -n -P`를 사용해 메인 스레드 블로킹(0ms) 없이 실행 상태를 5ms 내 감지합니다. |
 
@@ -119,22 +119,22 @@ flowchart LR
 
 ```bash
 # 1. 저장소 클론 및 환경변수 준비
-git clone https://github.com/jj2084jj/my-cms.git
-cd my-cms
+git clone https://github.com/jj2084jj/devops-hub.git
+cd devops-hub
 cp .env.example .env
 
 # 2. PostgreSQL 실행 (Docker)
 docker compose up -d
 
-# 3. 의존성 설치 및 macOS 데스크탑 앱 설치 (/Applications/My CMS.app)
+# 3. 의존성 설치 및 macOS 데스크탑 앱 설치 (/Applications/DevOps Hub.app)
 npm install
 npm run app:install
 ```
 
-설치가 완료되면 **Spotlight에서 `My CMS`를 실행**하거나 응용 프로그램 폴더에서 `/Applications/My CMS.app`을 여세요!
+설치가 완료되면 **Spotlight에서 `DevOps Hub`를 실행**하거나 응용 프로그램 폴더에서 `/Applications/DevOps Hub.app`을 여세요!
 
 1. 앱이 열리면 **게임식 스포트라이트 튜토리얼**이 자동으로 시작됩니다.
-2. **서버 관리** 탭에서 **`My CMS 서버 (:8090)`** 의 **`시작`** 버튼을 누르면 Rust 백엔드가 켜집니다. *(또는 터미널에서 `cd server && cargo run`)*
+2. **서버 관리** 탭에서 **`DevOps Hub 서버 (:8090)`** 의 **`시작`** 버튼을 누르면 Rust 백엔드가 켜집니다. *(또는 터미널에서 `cd server && cargo run`)*
 3. **전체 트래킹 현황** 탭에서 `.env`의 `ADMIN_PASSWORD` (로컬 기본값: **`admin1234`**)로 로그인합니다.
 
 > **웹 개발 모드로만 실행하고 싶을 때**: `npm run dev` (`http://localhost:5174`)
@@ -146,12 +146,12 @@ npm run app:install
 `packages/tracker`는 의존성 0개, 번들 크기 3.5KB의 경량 브라우저 트래커입니다.
 
 ### 1. CMS에서 서비스 등록
-`My CMS` → **`서비스 관리`** 탭에서 `service_id` (예: `my-saas`)와 핵심 퍼널 단계를 저장합니다.
+`DevOps Hub` → **`서비스 관리`** 탭에서 `service_id` (예: `my-saas`)와 핵심 퍼널 단계를 저장합니다.
 
 ### 2. 프론트엔드 연동
 
 ```ts
-import { initTracker, track } from "my-cms-tracker";
+import { initTracker, track } from "devops-hub-tracker";
 
 // 앱 최초 진입 시 1회 초기화
 initTracker({
@@ -174,7 +174,7 @@ track("signup_completed", { method: "google" });
 | 변수명 | 기본값 | 설명 |
 |---|---|---|
 | `CMS_PORT` | `8090` | Rust 백엔드 API 포트 |
-| `DATABASE_URL` | `postgres://mycms:localdevpassword@localhost:5432/my_cms_db` | PostgreSQL 연결 URL |
+| `DATABASE_URL` | `postgres://devopshub:localdevpassword@localhost:5432/devops_hub_db` | PostgreSQL 연결 URL |
 | `ADMIN_PASSWORD` | `admin1234` | CMS 관리자 로그인 비밀번호 (운영 시 반드시 변경) |
 | `ADMIN_SESSION_SECRET` | `change-me-session-secret` | HttpOnly 세션 쿠키 서명 키 |
 | `ANALYTICS_IP_SALT` | `change-me-in-production-salt` | 방문자 IP SHA-256 해싱용 솔트 (원본 IP 미저장) |
@@ -186,12 +186,12 @@ track("signup_completed", { method: "google" });
 ## 프로젝트 구조
 
 ```text
-my-cms/
+devops-hub/
  ├─ server/                 # 순수 Rust(Axum + SQLx) 백엔드 (:8090)
  │   ├─ migrations/         # 001_init_cms.sql (자동 초기화)
  │   └─ src/                # analytics_store, analytics_controller, admin_controller
  ├─ packages/
- │   └─ tracker/            # 경량 브라우저 SDK (my-cms-tracker, 3.5KB)
+ │   └─ tracker/            # 경량 브라우저 SDK (devops-hub-tracker, 3.5KB)
  ├─ src/                    # React + Vite + Tailwind + Recharts 대시보드 UI
  ├─ electron/               # macOS 데스크탑 앱 (main.cjs, preload.cjs, server-ops.cjs)
  ├─ tests/                  # 화이트/블랙박스 11개 자동화 TC (desktop-edge-cases.test.mjs)

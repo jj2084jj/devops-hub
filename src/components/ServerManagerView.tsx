@@ -50,7 +50,7 @@ export function ServerManagerView() {
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 text-sm text-slate-300 space-y-2">
         <p className="font-semibold text-white">데스크탑 앱 전용 기능입니다</p>
         <p className="text-xs text-slate-400">
-          로컬 서버 시작/중지/로그 제어는 맥북에 설치된 <strong>My CMS.app</strong> 데스크탑 앱에서 바로 동작합니다.
+          로컬 서버 시작/중지/로그 제어는 맥북에 설치된 <strong>DevOps Hub.app</strong> 데스크탑 앱에서 바로 동작합니다.
         </p>
       </div>
     );
@@ -325,7 +325,7 @@ export function ServerManagerView() {
             <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3 bg-slate-900">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">
                 <Terminal className="h-4 w-4 text-indigo-400" />
-                {logTarget.name} 로그 (`~/.my-cms/logs/{logTarget.id}.log`)
+                {logTarget.name} 로그 (`~/.devops-hub/logs/{logTarget.id}.log`)
               </div>
               <button
                 onClick={() => setLogTarget(null)}

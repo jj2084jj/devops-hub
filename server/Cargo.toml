@@ -1,5 +1,5 @@
 [package]
-name = "my_cms_server"
+name = "devops_hub_server"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight multi-service analytics collector and CMS backend"

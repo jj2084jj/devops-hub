@@ -4,8 +4,8 @@ export function generateTrackingSnippet(
   serviceId: string,
   writeKey = "YOUR_WRITE_KEY"
 ): string {
-  return `// npm install my-cms-tracker
-import { initTracker, track } from "my-cms-tracker";
+  return `// npm install devops-hub-tracker
+import { initTracker, track } from "devops-hub-tracker";
 
 initTracker({
   endpoint: "${API_BASE}/api/v1/events",

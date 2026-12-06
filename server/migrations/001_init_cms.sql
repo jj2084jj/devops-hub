@@ -1,4 +1,4 @@
--- My CMS: Multi-Service Analytics & CMS Schema
+-- DevOps Hub: Multi-Service Analytics & CMS Schema
 
 CREATE TABLE IF NOT EXISTS services (
     id VARCHAR(64) PRIMARY KEY,

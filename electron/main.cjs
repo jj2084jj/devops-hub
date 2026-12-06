@@ -180,7 +180,7 @@ async function createWindow() {
     height: 840,
     minWidth: 960,
     minHeight: 640,
-    title: "My CMS — 서버 & 트래킹 매니저",
+    title: "DevOps Hub — 서버 & 트래킹 매니저",
     backgroundColor: "#020617",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),

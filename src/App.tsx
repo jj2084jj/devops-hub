@@ -113,7 +113,7 @@ export default function App() {
         <div className="space-y-6">
           <div>
             <h1 className="text-base font-bold text-white tracking-tight">
-              My CMS
+              DevOps Hub
             </h1>
             <p className="text-[11px] text-slate-500">
               {isDesktop ? "데스크탑 서버 & 트래킹 매니저" : "멀티 서비스 통합 트래킹"}
@@ -225,7 +225,7 @@ export default function App() {
             CMS API:{" "}
             {authQ.isError ? (
               <span className="text-amber-400">
-                오프라인 (서버 관리에서 :8090 My CMS 서버를 켜세요)
+                오프라인 (서버 관리에서 :8090 DevOps Hub 서버를 켜세요)
               </span>
             ) : authQ.data?.db_connected ? (
               <span className="text-emerald-400">PostgreSQL 연결됨</span>

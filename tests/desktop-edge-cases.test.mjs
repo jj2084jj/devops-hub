@@ -8,12 +8,12 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const ops = require("../electron/server-ops.cjs");
 
-const APP_PATH = "/Applications/My CMS.app";
-const BIN_PATH = path.join(APP_PATH, "Contents/MacOS/My CMS");
+const APP_PATH = "/Applications/DevOps Hub.app";
+const BIN_PATH = path.join(APP_PATH, "Contents/MacOS/DevOps Hub");
 const CMS_PORT = Number(process.env.CMS_PORT || 8090);
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin1234";
 
-test("TC-01: /Applications/My CMS.app 번들 존재 및 유효한 deep codesign 서명 확인", () => {
+test("TC-01: /Applications/DevOps Hub.app 번들 존재 및 유효한 deep codesign 서명 확인", () => {
   assert.ok(fs.existsSync(APP_PATH), "앱 번들이 /Applications에 설치되어 있어야 합니다.");
   assert.ok(fs.existsSync(BIN_PATH), "실행 바이너리가 존재해야 합니다.");
 
@@ -50,7 +50,7 @@ test("TC-04: 존재하지 않는 작업 폴더(cwd) 시작 시 크래시 없이 
       ops.startServer({
         id: "broken-test",
         port: 59999,
-        cwd: "/nonexistent/path/my-cms-test",
+        cwd: "/nonexistent/path/devops-hub-test",
         command: "node",
         args: ["-v"],
       }),
@@ -64,9 +64,9 @@ test("TC-05: 잘못된 포트 번호 입력 시 getListeningPids 안전하게 �
   assert.deepEqual(ops.getListeningPids(NaN), []);
 });
 
-test("TC-06: 범용 DEFAULT_SERVERS에 개인 경로 하드코딩 없이 my-cms-server(:8090) 기본 포함", () => {
+test("TC-06: 범용 DEFAULT_SERVERS에 개인 경로 하드코딩 없이 devops-hub-server(:8090) 기본 포함", () => {
   const servers = ops.DEFAULT_SERVERS;
-  assert.ok(servers.some((s) => s.id === "my-cms-server" && s.port === 8090));
+  assert.ok(servers.some((s) => s.id === "devops-hub-server" && s.port === 8090));
   for (const s of servers) {
     assert.ok(String(s.url).startsWith("http://localhost:"), "기본 서버 URL은 localhost여야 합니다.");
   }
@@ -76,7 +76,7 @@ test("TC-07: 이미 실행 중인 CMS 포트 중복 시작 방어 확인", async
   const open = await ops.isPortOpenAsync(CMS_PORT);
   if (open) {
     const res = ops.startServer({
-      id: "my-cms-server",
+      id: "devops-hub-server",
       port: CMS_PORT,
       cwd: path.resolve("server"),
       command: "cargo",
@@ -87,9 +87,9 @@ test("TC-07: 이미 실행 중인 CMS 포트 중복 시작 방어 확인", async
   }
 });
 
-test("TC-08: 실제 설치된 /Applications/My CMS.app 기동 후 내장 HTTP 서버 및 React DOM 렌더링 검증", async () => {
+test("TC-08: 실제 설치된 /Applications/DevOps Hub.app 기동 후 내장 HTTP 서버 및 React DOM 렌더링 검증", async () => {
   try {
-    execFileSync("pkill", ["-f", "My CMS.app/Contents/MacOS/My CMS"], { stdio: "ignore" });
+    execFileSync("pkill", ["-f", "DevOps Hub.app/Contents/MacOS/DevOps Hub"], { stdio: "ignore" });
     await ops.sleep(400);
   } catch {
     // no existing instance
@@ -137,7 +137,7 @@ test("TC-08: 실제 설치된 /Applications/My CMS.app 기동 후 내장 HTTP �
     assert.ok(
       diag.titleText.includes("로컬 & 상용 서버 관리") ||
         diag.titleText.includes("STEP 1") ||
-        diag.titleText.includes("My CMS"),
+        diag.titleText.includes("DevOps Hub"),
       `예상 UI 텍스트 누락: ${diag.titleText}`
     );
   } finally {

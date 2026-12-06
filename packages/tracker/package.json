@@ -1,7 +1,7 @@
 {
-  "name": "my-cms-tracker",
+  "name": "devops-hub-tracker",
   "version": "0.1.0",
-  "description": "Zero-dependency lightweight browser analytics tracker with batching and sendBeacon for My CMS",
+  "description": "Zero-dependency lightweight browser analytics tracker with batching and sendBeacon for DevOps Hub",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

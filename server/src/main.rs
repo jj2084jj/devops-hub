@@ -48,7 +48,7 @@ fn build_admin_cors() -> CorsLayer {
 }
 
 async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok", "service": "my-cms-server" }))
+    Json(json!({ "status": "ok", "service": "devops-hub-server" }))
 }
 
 async fn shutdown_signal() {
@@ -83,7 +83,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,my_cms_server=debug".into()),
+                .unwrap_or_else(|_| "info,devops_hub_server=debug".into()),
         )
         .init();
 
@@ -95,7 +95,7 @@ async fn main() {
             .unwrap_or(false);
 
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgres://mycms:localdevpassword@localhost:5432/my_cms_db".to_string()
+        "postgres://devopshub:localdevpassword@localhost:5432/devops_hub_db".to_string()
     });
 
     let ip_salt = std::env::var("ANALYTICS_IP_SALT")
@@ -142,7 +142,7 @@ async fn main() {
     if let Err(err) = store.ensure_schema().await {
         warn!("CMS 스키마 초기화 실패: {}", err);
     } else if store.is_connected() {
-        info!("My CMS 스키마 준비 완료");
+        info!("DevOps Hub 스키마 준비 완료");
     }
 
     let enforce_write_key = std::env::var("ENFORCE_WRITE_KEY")
@@ -201,7 +201,7 @@ async fn main() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8090);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    info!("My CMS 범용 서버 시작: http://{}", addr);
+    info!("DevOps Hub 범용 서버 시작: http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

@@ -1,9 +1,9 @@
 export interface TrackerConfig {
   /** Events ingest endpoint (e.g. "http://localhost:8090/api/v1/events") */
   endpoint: string;
-  /** Registered service_id in My CMS */
+  /** Registered service_id in DevOps Hub */
   serviceId: string;
-  /** Service write_key issued by My CMS */
+  /** Service write_key issued by DevOps Hub */
   writeKey?: string;
   /** Override environment ("prod" | "dev" | "staging"). Defaults to hostname auto-detection. */
   env?: "prod" | "dev" | "staging";
@@ -100,7 +100,7 @@ function bindLifecycle() {
 }
 
 /**
- * Initialize the My CMS tracker once at app startup.
+ * Initialize the DevOps Hub tracker once at app startup.
  */
 export function initTracker(config: TrackerConfig): void {
   activeConfig = config;

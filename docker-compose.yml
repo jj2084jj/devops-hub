@@ -1,16 +1,16 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: my-cms-postgres
+    container_name: devops-hub-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: mycms
+      POSTGRES_USER: devopshub
       POSTGRES_PASSWORD: localdevpassword
-      POSTGRES_DB: my_cms_db
+      POSTGRES_DB: devops_hub_db
     ports:
       - "5432:5432"
     volumes:
-      - my_cms_pgdata:/var/lib/postgresql/data
+      - devops_hub_pgdata:/var/lib/postgresql/data
 
 volumes:
-  my_cms_pgdata:
+  devops_hub_pgdata:

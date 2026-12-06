@@ -36,7 +36,7 @@ export function LoginView({ onSuccess }: Props) {
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold text-white">My CMS</h1>
+            <h1 className="text-lg font-semibold text-white">DevOps Hub</h1>
             <p className="text-xs text-slate-400">멀티 서비스 통합 트래킹 & 운영</p>
           </div>
         </div>

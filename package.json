@@ -1,5 +1,5 @@
 {
-  "name": "my-cms",
+  "name": "devops-hub",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -10,12 +10,12 @@
     "preview": "vite preview --port 5174",
     "app:dev": "ELECTRON_DEV_URL=http://localhost:5174 electron .",
     "app:build": "npm run build && electron-builder --mac dir",
-    "app:install": "(pkill -f \"My CMS.app\" || true) && npm run app:build && rm -rf \"/Applications/My CMS.app\" && cp -R \"release/mac-arm64/My CMS.app\" \"/Applications/My CMS.app\" && xattr -cr \"/Applications/My CMS.app\" && codesign --force --deep --sign - \"/Applications/My CMS.app\"",
+    "app:install": "(pkill -f \"DevOps Hub.app\" || true) && npm run app:build && rm -rf \"/Applications/DevOps Hub.app\" && cp -R \"release/mac-arm64/DevOps Hub.app\" \"/Applications/DevOps Hub.app\" && xattr -cr \"/Applications/DevOps Hub.app\" && codesign --force --deep --sign - \"/Applications/DevOps Hub.app\"",
     "test:desktop": "node --test tests/desktop-edge-cases.test.mjs"
   },
   "build": {
-    "appId": "com.joeun.mycms",
-    "productName": "My CMS",
+    "appId": "com.devopshub.app",
+    "productName": "DevOps Hub",
     "asar": false,
     "directories": {
       "output": "release"

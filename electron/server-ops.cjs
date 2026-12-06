@@ -4,15 +4,15 @@ const os = require("os");
 const net = require("net");
 const { spawn, execFile, execFileSync } = require("child_process");
 
-const DATA_DIR = path.join(os.homedir(), ".my-cms");
+const DATA_DIR = path.join(os.homedir(), ".devops-hub");
 const LOG_DIR = path.join(DATA_DIR, "logs");
 const SERVERS_FILE = path.join(DATA_DIR, "servers.json");
 const RUNTIME_STATE_FILE = path.join(DATA_DIR, "runtime-state.json");
 
 const DEFAULT_SERVERS = [
   {
-    id: "my-cms-server",
-    name: "My CMS 서버 (트래킹 & API)",
+    id: "devops-hub-server",
+    name: "DevOps Hub 서버 (트래킹 & API)",
     port: 8090,
     cwd: path.join(__dirname, "..", "server"),
     command: "cargo",
@@ -183,7 +183,7 @@ function getProcessCwd(pid) {
 }
 
 /**
- * 종료 전 프로세스 소유권 검증: My CMS가 직접 시작한 PID이거나, 실제 cwd가 등록된 srv.cwd와 일치해야만 종료 허용
+ * 종료 전 프로세스 소유권 검증: DevOps Hub가 직접 시작한 PID이거나, 실제 cwd가 등록된 srv.cwd와 일치해야만 종료 허용
  */
 function verifyProcessOwnership(pid, srv) {
   if (!srv) return { allowed: false, reason: "서비스 메타데이터가 없습니다." };
